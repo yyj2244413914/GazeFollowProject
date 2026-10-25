@@ -1,0 +1,15 @@
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+
+# 大文件：视频、模型权重、npy 数组（GitHub 放不下，请用网盘/OSS 自行备份）
+*.mp4
+*.npy
+*.onnx
+
+# 内嵌的 gazelle-dinov3 仓库（如需版本管理，请单独 push 或改成 submodule）
+gazelle-dinov3/
+
+# 万一备份目录还在项目里，也忽略掉
+.git_backup/
