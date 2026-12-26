@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>GazeFollow 跨端实时演示</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- ================= 电脑端（默认入口） ================= -->
+<div id="pc-view">
+  <header id="topbar">
+    <div id="topbar-left">
+      <div id="score-empty">
+        <div class="s-title">尚未标注 ROI</div>
+        <div class="s-sub">点击右侧「标注 ROI」在左画面框选关注区，1 个框 = 课堂模式，2 个及以上 = 展馆排行</div>
+      </div>
+      <div id="score-classroom" class="hidden">
+        <div class="s-title">课堂注意力评估</div>
+        <div class="s-big">实时分数 Score_k = <span id="cls-rt">0.0000</span></div>
+        <div class="s-sub">焦点区：<span id="cls-name">焦点区</span>　　累计分数 Score_class = <span id="cls-avg">0.0000</span>　（已计 <span id="cls-frames">0</span> 帧）</div>
+      </div>
+      <div id="score-museum" class="hidden">
+        <div class="s-title">展馆艺术品关注度排行（实时）</div>
+        <div class="rank-scroll" id="rank-scroll">
+          <table class="rank-table">
+            <thead>
+              <tr><th>名次</th><th>艺术品</th><th>归一化得分</th><th>实时得分</th></tr>
+            </thead>
+            <tbody id="rank-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+    <div id="topbar-right">
+      <span class="ms" id="tb-ms">-- ms/帧</span>
+      <span id="tb-heads">人数 --</span>
+      <span class="ep-tag" id="tb-ep" title="推理后端">CUDA</span>
+    </div>
+  </header>
+
+  <main id="panels">
+    <div id="stage">
+      <div class="video-row">
+        <section class="panel">
+          <div class="panel-title">
+            <span>手机实时画面（原始）</span>
+            <span class="title-tags">
+              <span id="sync-label" class="tag">同帧同步</span>
+              <span id="src-label" class="tag"></span>
+            </span>
+          </div>
+          <div id="left-box">
+            <video id="left-video" autoplay playsinline muted></video>
+            <canvas id="left-sync-canvas" class="hidden"></canvas>
+            <canvas id="left-overlay"></canvas>
+            <div id="left-placeholder" class="placeholder">等待手机画面接入…</div>
+          </div>
+        </section>
+        <section class="panel">
+          <div class="panel-title">
+            <span>电脑实时处理结果（本地推理）</span>
+            <span id="pipe-label" class="tag">模型加载中…</span>
+          </div>
+          <div id="right-box">
+            <canvas id="right-canvas"></canvas>
+            <div id="heat-legend" class="heat-legend" title="热力图按当前帧/累积热力峰值归一化：蓝色表示关注度较低，黄/红色表示多人视线集中区域">
+              <div class="legend-title">注意力热力</div>
+              <div class="legend-bar"></div>
+              <div class="legend-scale"><span>低 0.0</span><span>0.5</span><span>高 1.0</span></div>
+            </div>
+            <div id="right-placeholder" class="placeholder">
+              <div class="placeholder-inner">
+                <div id="right-spinner" class="spinner"></div>
+                <div id="right-placeholder-text">正在连接本地推理服务…</div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- 实时得分曲线面板 -->
+      <section id="chart-panel">
+        <div class="chart-header">
+          <div class="chart-title-wrap">
+            <span class="chart-title">实时得分曲线</span>
+            <span id="chart-mode-tag" class="tag">未标注</span>
+            <div id="chart-legend" class="chart-legend"></div>
+          </div>
+          <div class="chart-actions">
+            <button id="btn-export-csv" class="mini-btn" title="导出逐帧得分与汇总（CSV，Excel 可直接打开）" disabled>导出 CSV</button>
+            <button id="btn-export-png" class="mini-btn" title="导出高清晰度得分曲线截图（PNG）" disabled>导出截图</button>
+            <button id="btn-toggle-chart" class="mini-btn">折叠</button>
+          </div>
+        </div>
+        <div id="chart-body">
+          <div id="chart-canvas-wrap">
+            <canvas id="score-chart"></canvas>
+            <div id="chart-empty" class="chart-empty">标注并应用 ROI 后将在此实时绘制注意力得分曲线</div>
+          </div>
+          <div id="chart-rank-pane" class="hidden">
+            <div class="chart-rank-head">
+              <span>ROI 名称</span>
+              <span>累计分数</span>
+            </div>
+            <div id="chart-rank-scroll" class="chart-rank-scroll">
+              <table class="chart-rank-table">
+                <tbody id="chart-rank-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <aside id="controls">
+      <div id="pipe-banner" class="pipe-banner loading">
+        <div class="pipe-banner-row">
+          <span class="pipe-dot"></span>
+          <span id="pipe-banner-text">正在连接推理服务…</span>
+        </div>
+        <div id="pipe-progress" class="pipe-progress"><div class="pipe-progress-bar"></div></div>
+      </div>
+
+      <div class="ctl-title">画面源</div>
+      <select id="src-select">
+        <option value="phone" selected>手机直播（WebRTC）</option>
+        <option value="file">本地视频测试（排练用）</option>
+      </select>
+      <input type="file" id="file-input" accept="video/*" class="hidden">
+      <div id="src-hint" class="muted small">选「本地视频」后从本机挑一个视频文件，即可不接手机完整排练</div>
+
+      <div class="ctl-title">右栏渲染模式</div>
+      <select id="mode-select" disabled title="等待推理模型加载就绪">
+        <option value="mix" selected>mix（热力 + 标注 + 视线）</option>
+        <option value="overlay">overlay（热力 + 标注）</option>
+        <option value="gaze">gaze（标注 + 视线落点）</option>
+      </select>
+      <label class="chk-row" title="开启后左栏按 frame_id 与右栏推理结果严格同帧刷新；关闭则左栏直接播原始直播流">
+        <input type="checkbox" id="chk-sync-frames" checked>
+        <span>左右画面严格同帧同步</span>
+      </label>
+
+      <div class="ctl-title">ROI 关注区 &amp; 目标分割</div>
+      <div class="btn-row">
+        <button id="btn-mark">标注 ROI</button>
+        <button id="btn-apply-roi" disabled title="等待推理模型加载就绪">应用 ROI</button>
+      </div>
+      <div class="btn-row">
+        <button id="btn-clear-roi">清空 ROI</button>
+        <button id="btn-reset-scores" disabled title="等待推理模型加载就绪">重置累计分</button>
+      </div>
+      <div class="btn-row">
+        <button id="btn-reseg" disabled title="重新提取当前画面中各 ROI 的物体分割掩码">重新分割</button>
+        <button id="btn-reset-heat" disabled title="等待推理模型加载就绪">重置热力</button>
+      </div>
+      <label class="chk-row" title="逐帧跟踪并分割每个 ROI 物体，在右栏显示掩码；物体离开画面时掩码自动消失">
+        <input type="checkbox" id="chk-seg-mask" checked disabled>
+        <span>物体实时跟踪与掩码</span>
+      </label>
+      <div id="seg-engine-hint" class="muted small">跟踪分割：加载中…</div>
+      <ul id="roi-list"></ul>
+
+      <div class="ctl-title">手机接入</div>
+      <div class="qr-wrap"><img id="qr" alt="手机扫码进入"></div>
+      <div id="room-url" class="mono small"></div>
+      <button id="btn-copy" class="wide">复制手机链接</button>
+    </aside>
+  </main>
+
+  <footer id="statusbar">
+    <span id="st-conn" class="dot">信令连接中…</span>
+    <span id="st-room">房间 --</span>
+    <span id="st-latency">端到端 -- ms</span>
+    <span id="st-proc">推理 -- ms</span>
+    <span id="st-fps">-- fps</span>
+    <span id="st-frames">已处理 -- 帧</span>
+  </footer>
+</div>
+
+<!-- ================= 手机端 ================= -->
+<div id="phone-view" class="hidden">
+  <div id="phone-status" class="phone-status">正在连接电脑端…</div>
+  <video id="phone-preview" autoplay playsinline muted></video>
+  <div id="phone-room" class="mono"></div>
+  <div class="phone-hint">请保持本页面在前台、不要锁屏<br>推流默认使用 1280×720 后置摄像头画面，建议横屏对准场景</div>
+  <button id="phone-retry" class="hidden">重新连接</button>
+</div>
+
+<!-- ROI 命名弹窗 -->
+<div id="modal" class="hidden">
+  <div class="modal-card">
+    <div class="modal-title">给这个关注区起个名字</div>
+    <input id="modal-input" type="text" placeholder="例如：黑板 / 画作1">
+    <div class="modal-btns">
+      <button id="modal-ok">确定</button>
+      <button id="modal-cancel">取消</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="hidden"></div>
+
+<script src="app.js"></script>
+</body>
+</html>

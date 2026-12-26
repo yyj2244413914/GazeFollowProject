@@ -1,0 +1,7 @@
+# 本子项目新增依赖（其余 onnxruntime-gpu / opencv-python / numpy 复用现有环境）
+websockets>=13        # WSS 信令 + HTTPS 静态页（同一端口）
+                      # 注意：15.0.1 的 asyncio 客户端在「另一任务 recv + 本任务 send」
+                      # 并发时收不到消息；本项目所有收发都遵循单任务模式，勿改回并发。
+qrcode>=7             # 电脑端页面生成手机扫码二维码
+pillow                # 二维码 PNG 输出（现有环境已装，此处声明以防万一）
+cryptography          # 自签名证书生成（手机摄像头权限必需 HTTPS）

@@ -3,13 +3,18 @@ __pycache__/
 *.pyc
 *.pyo
 
-# 大文件：视频、模型权重、npy 数组（GitHub 放不下，请用网盘/OSS 自行备份）
+# 大文件：视频、模型权重、npy 数组、超大演示文稿（超 GitHub 100 MB 限制，请用网盘/Releases 备份）
 *.mp4
 *.npy
 *.onnx
+*.pt
+*.pptx
 
-# 内嵌的 gazelle-dinov3 仓库（如需版本管理，请单独 push 或改成 submodule）
+# 内嵌的第三方 gazelle-dinov3 仓库（如需版本管理，请单独 push 或改成 submodule）
 gazelle-dinov3/
+
+# 本地自动生成的自签名 HTTPS 证书与私钥（勿上传至公开仓库）
+web跨端实时演示子项目/cert/
 
 # 万一备份目录还在项目里，也忽略掉
 .git_backup/

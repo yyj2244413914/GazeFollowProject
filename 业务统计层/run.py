@@ -31,9 +31,29 @@ from collections import Counter, defaultdict
 # 路径
 # ---------------------------------------------------------------------------
 HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
 ROI_PATH = os.path.join(HERE, 'roi.json')
-DEFAULT_DATA_DIR = r'E:\GazeFollow\结果输出文件夹'
-DEFAULT_VIDEO = r'E:\GazeFollow\sample.mp4'
+DEFAULT_DATA_DIR = os.path.join(ROOT, '结果输出文件夹')
+DEFAULT_VIDEO = os.path.join(ROOT, 'sample.mp4')
+
+
+def _resolve_latest_data_dir(data_dir):
+    """若 data_dir 下直接没有产物，则自动读取最新时间戳子目录。"""
+    if (os.path.exists(os.path.join(data_dir, 'gaze_log.csv'))
+            or os.path.exists(os.path.join(data_dir, 'heatmaps.npy'))):
+        return data_dir
+    if os.path.isdir(data_dir):
+        subs = sorted(
+            [os.path.join(data_dir, nm) for nm in os.listdir(data_dir)
+             if os.path.isdir(os.path.join(data_dir, nm)) and (
+                 os.path.exists(os.path.join(data_dir, nm, 'gaze_log.csv'))
+                 or os.path.exists(os.path.join(data_dir, nm, 'heatmaps.npy'))
+             )],
+            reverse=True,
+        )
+        if subs:
+            return subs[0]
+    return data_dir
 
 # ---------------------------------------------------------------------------
 # 头姿：0~7，-1 未知
@@ -105,6 +125,28 @@ def which_roi(nx, ny, rois):
     return 'other'
 
 
+def _screen_size():
+    """屏幕逻辑分辨率（已考虑系统缩放），拿不到就回退 1920x1080。"""
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        w, h = u.GetSystemMetrics(0), u.GetSystemMetrics(1)
+        if w > 0 and h > 0:
+            return w, h
+    except Exception:
+        pass
+    try:
+        import tkinter
+        r = tkinter.Tk()
+        r.withdraw()
+        w, h = r.winfo_screenwidth(), r.winfo_screenheight()
+        r.destroy()
+        return w, h
+    except Exception:
+        pass
+    return 1920, 1080
+
+
 def mark_rois(video, clear=False):
     """弹窗拖框标记 ROI -> 本文件夹 roi.json。
 
@@ -129,6 +171,15 @@ def mark_rois(video, clear=False):
 
     H, W = frame.shape[:2]
 
+    # 显示缩放：原始画面超过屏幕 80% 时缩小显示，框会自动映射回原始坐标
+    sw, sh = _screen_size()
+    scale = min(1.0, int(sw * 0.8) / W, int(sh * 0.8) / H)
+    disp = cv2.resize(frame, (int(round(W * scale)), int(round(H * scale)))) \
+        if scale < 1.0 else frame
+    inv = 1.0 / scale
+    if scale < 1.0:
+        print(f' 画面 {W}x{H} 较大，已缩放到 {disp.shape[1]}x{disp.shape[0]} 显示')
+
     def _save():
         with open(ROI_PATH, 'w', encoding='utf-8') as f:
             json.dump(rois, f, ensure_ascii=False, indent=2)
@@ -146,7 +197,7 @@ def mark_rois(video, clear=False):
     idx = 1
     while True:
         try:
-            r = cv2.selectROI(f'ROI{idx}: drag then Enter | Esc = finish', frame, False)
+            r = cv2.selectROI(f'ROI{idx}: drag then Enter | Esc = finish', disp, False)
         except (KeyboardInterrupt, cv2.error):
             print('\n  已结束标记')
             break
@@ -155,6 +206,12 @@ def mark_rois(video, clear=False):
         if w <= 0 or h <= 0:
             print('  （没有选择区域，结束标记）')
             break
+
+        # 缩略图坐标 -> 原始像素坐标
+        x = int(round(x * inv))
+        y = int(round(y * inv))
+        w = int(round(w * inv))
+        h = int(round(h * inv))
 
         try:
             name = input(f'ROI{idx} 叫什么？(如 黑板，直接回车用 roi{idx}): ').strip()
@@ -179,11 +236,12 @@ def mark_rois(video, clear=False):
     print(f'\n共 {len(rois)} 个 ROI 已保存 -> {ROI_PATH}')
     print(f'焦点区(算课堂得分) = {list(rois.keys())[0]}')
 
-    preview = frame.copy()
+    dh, dw = disp.shape[:2]
+    preview = disp.copy()
     for name, spec in rois.items():
         x1, y1, x2, y2 = spec['box']
-        p1 = (int(x1 * W), int(y1 * H))
-        p2 = (int(x2 * W), int(y2 * H))
+        p1 = (int(x1 * dw), int(y1 * dh))
+        p2 = (int(x2 * dw), int(y2 * dh))
         cv2.rectangle(preview, p1, p2, (0, 255, 255), 3)
         put_text(preview, name, (p1[0], max(28, p1[1] - 8)))
     cv2.imshow('ROI preview - press any key to close', preview)
@@ -228,7 +286,7 @@ def main():
     focus_names = ([s.strip() for s in args.focus_roi.split(',') if s.strip()]
                    if args.focus_roi else (list(rois.keys())[:1] if rois else []))
 
-    d = args.data_dir
+    d = _resolve_latest_data_dir(args.data_dir)
     gaze = load_rows(os.path.join(d, 'gaze_log.csv'))
     hm_path = os.path.join(d, 'heatmaps.npy')
 
