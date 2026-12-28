@@ -81,7 +81,7 @@ GazeFollow/
 ├── README.md                              ← 项目总览、快速开始与学术规范声明（本文件）
 ├── 报告撰写文件夹/                         ← 完整《需求分析与系统设计报告》及配图资源
 │   ├── 项目报告.md                        需求文档 + 设计文档完整报告
-│   └── assets/                            架构图、论文原理图、行业数据、Web 前端实拍与实测可视化图（13 张）
+│   └── assets/                            架构图、论文原理图、行业数据、Web 前端实拍与连续帧演进图（16 张）
 ├── 模型参数/                               ← 双档位权重目录（.onnx/.pt 已忽略，详见其内 README.md）
 │   ├── 实时演示组合/                       DEIMv2-S + Gazelle-M + MobileSAM
 │   ├── 离线高精组合/                       DEIMv2-X + Gazelle-X + MobileSAM
@@ -195,6 +195,9 @@ python showModel.py --video 0 --mark                                # 接本机�
 - **Web 跨端实时推流实测（10 秒 30fps 模拟手机推流，`课堂素材_3.mp4` 均 15 人 + MobileSAM 掩码）**：
   - 300 帧输入经单槽丢帧队列处理返回 38 帧（稳定 **3.80 fps**），GPU 纯推理平均 **258.5 ms**，端到端延迟平均 **278.9 ms**，无延迟积压；
   - 实测 `gaze_batch = 4` 为工程黄金值（平均 257.3 ms），而 `gaze_batch = 16 / 32` 耗时将分别暴涨至 `2,234 ms / 8,310 ms`。
+
+![智慧课堂动态掩码横排连续帧](./报告撰写文件夹/assets/fig14_filmstrip_classroom_tracking.png)
+![NBA赛事200人热点追踪横排连续帧](./报告撰写文件夹/assets/fig16_filmstrip_nba_hotspot.png)
 
 ---
 
