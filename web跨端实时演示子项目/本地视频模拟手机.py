@@ -37,6 +37,26 @@ except ImportError:                                     # 兼容旧版 websocket
 HDR_OUT = struct.Struct('>2sQdd')                       # F2 结果帧头（26 字节）
 
 DEFAULT_URL = 'ws://127.0.0.1:8443/session?room=rehearsal'
+ROOT = Path(__file__).resolve().parent.parent
+VIDEO_SRC_DIR = ROOT / '视频素材' / '视频源'
+ROI_DIR = ROOT / '视频素材' / 'ROI标记'
+DEFAULT_VIDEO = str(ROOT / 'sample.mp4')
+
+
+def _resolve_video(v):
+    p = Path(v)
+    if p.exists():
+        return str(p)
+    cand = VIDEO_SRC_DIR / p.name
+    return str(cand) if cand.exists() else str(p)
+
+
+def _resolve_roi(r):
+    p = Path(r)
+    if p.exists():
+        return str(p)
+    cand = ROI_DIR / (p.name if p.suffix.lower() == '.json' else f'{p.name}.json')
+    return str(cand) if cand.exists() else str(p)
 
 
 async def amain(args):
@@ -52,7 +72,7 @@ async def amain(args):
     async with connect(args.url, ssl=sslctx, max_size=16 * 1024 * 1024) as ws:
         # ---- ROI（可选）----
         if args.roi:
-            with open(args.roi, encoding='utf-8-sig') as f:
+            with open(_resolve_roi(args.roi), encoding='utf-8-sig') as f:
                 rois = json.load(f)
             await ws.send(json.dumps({'type': 'roi', 'rois': rois},
                                      ensure_ascii=False))
@@ -66,9 +86,10 @@ async def amain(args):
             print(f'[服务] ready={resp.get("ready")} {resp.get("ready_msg")} '
                   f'ep={resp.get("ep")}')
 
-        cap = cv2.VideoCapture(args.video)
+        video_path = _resolve_video(args.video)
+        cap = cv2.VideoCapture(video_path)
         if not cap.isOpened():
-            print('打不开视频:', args.video)
+            print('打不开视频:', video_path)
             return
         fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
         fps = min(fps, 30.0)
@@ -180,13 +201,13 @@ async def amain(args):
 
 def main():
     ap = argparse.ArgumentParser(description='本地视频模拟手机推流（排练/自检）')
-    ap.add_argument('--video', default=r'E:\GazeFollow\sample.mp4')
+    ap.add_argument('--video', default=DEFAULT_VIDEO)
     ap.add_argument('--url', default=DEFAULT_URL,
                     help='服务器 /session 地址（默认 %(default)s）')
     ap.add_argument('--insecure', action='store_true',
                     help='服务器为 HTTPS 时跳过证书校验（仅测试用）')
     ap.add_argument('--roi', default='',
-                    help='ROI json 路径（验证打分用，例如 ..\\业务统计层\\roi.json）')
+                    help='ROI json 路径或文件名（例如 ..\\视频素材\\ROI标记\\课堂素材_3.json 或 课堂素材_3.json）')
     ap.add_argument('--frames', type=int, default=0, help='只推前 N 帧')
     ap.add_argument('--wait', type=float, default=20.0,
                     help='推完后等收尾的秒数（首帧 CUDA 预热慢，默认 20）')

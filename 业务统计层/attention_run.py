@@ -11,12 +11,17 @@
     python attention_run.py --video-mode overlay --max-frames 200
     python attention_run.py                        # 全部帧
 
-输出（默认写到 E:\\GazeFollow\\结果输出文件夹\\）：
-    video_<模式>.mp4                     可视化视频（mode: overlay/heatmap/gaze/mix）
+输出（默认自动在 项目根目录/结果输出文件夹/YYYYMMDD_HHMMSS/ 下归档）：
+    original.mp4                         原视频同步录像
+    video_<模式>.mp4                     推理可视化视频（mode: overlay/heatmap/gaze/mix）
+    live_curve.mp4                       实时得分折线录像（≥1 ROI 时）
+    attention_ranking.mp4                累计注意力排行录像（≥2 ROI 时）
     final_attention_heatmap.png          整段视频累积的注意力热力图
     final_attention_heatmap_overlay.png  累积热力图叠加在原首帧上
     gaze_log.csv                         每人每帧视线落点明细
     heatmaps.npy                         每帧全员注意力热力图(64x64)，供统计层用
+    得分.xlsx / 得分曲线.png              有 ROI 时自动导出
+    hotspots.csv                         无 ROI 时自动导出注意力最集中点轨迹
 
 四种可视化模式（由 render_frame() 统一渲染，业务统计层 GUI 也调用同一个函数）：
     overlay  原视频 + 热力图叠加 + 完整标注
@@ -24,7 +29,7 @@
     mix      overlay + gaze：热力图 + 标注 + 视线落点全都要
     heatmap  纯热力图，不含原视频
 
->>> 统计报表 / ROI 打分请运行： python E:\\GazeFollow\\业务统计层\\run.py
+>>> ROI 标定 / 文本报表请运行： python run.py --mark --clear / python run.py
 """
 
 import argparse
@@ -51,7 +56,12 @@ for _p in (GZ_DIR, WEB_DIR):
         sys.path.insert(0, _p)
 
 import demo_deimv2_onnx_wholebody34_with_edges as gz  # noqa: E402
-from calculate import AttentionScorer, load_rois      # noqa: E402
+from calculate import (                             # noqa: E402
+    AttentionScorer,
+    load_rois,
+    resolve_roi_path,
+    resolve_video_path,
+)
 import gpu_guard                                      # noqa: E402  GPU 后端校验
 from roi_segmenter import (                           # noqa: E402  目标跟踪与掩码分割
     ROISegmenter,
@@ -374,14 +384,15 @@ def main():
     )
 
     ap = argparse.ArgumentParser()
-    ap.add_argument('--video', default=os.path.join(ROOT, 'sample.mp4'))
+    ap.add_argument('--video', default=os.path.join(ROOT, 'sample.mp4'),
+                    help='视频路径或文件名（默认根目录 sample.mp4；仅写文件名时自动到 视频素材/视频源/ 查找）')
     ap.add_argument('--detector', default=default_det)
     ap.add_argument('--gazelle', default=default_gaze)
     ap.add_argument('--ep', default='cuda', choices=['cuda', 'tensorrt', 'cpu'])
     ap.add_argument('--roi', default='',
-                    help='ROI 文件路径（默认读 业务统计层/roi.json；为空或不存在则进入无 ROI 热点模式）')
+                    help='ROI 文件路径（留空时自动按视频名读 视频素材/ROI标记/<视频名>.json；不存在则进入无 ROI 热点模式）')
     ap.add_argument('--no-roi', action='store_true',
-                    help='强制忽略 roi.json，进入无 ROI 自动注意力最集中点/区域定位模式')
+                    help='强制忽略对应 ROI 文件，进入无 ROI 自动注意力最集中点/区域定位模式')
     ap.add_argument('--no-seg', action='store_true',
                     help='关闭 ROI 目标分割掩码（退回静态矩形框打分）')
     ap.add_argument('--no-annot', action='store_true',
@@ -414,6 +425,8 @@ def main():
     ap.add_argument('--max-frames', type=int, default=0)
     args = ap.parse_args()
 
+    video_path = resolve_video_path(args.video)
+
     # 1) 每次运行在结果输出文件夹新建「日期+时间」专属目录（YYYYMMDD_HHMMSS）
     out_dir = vw.make_timestamp_dir(args.out_root)
     out_csv = args.csv or os.path.join(out_dir, 'gaze_log.csv')
@@ -421,8 +434,9 @@ def main():
     out_heatmap = args.out_heatmap or os.path.join(out_dir, 'final_attention_heatmap.png')
     show = not args.no_show
 
-    # 2) 运行前判断 ROI 数量（0 个 / 1 个 / 多个）
-    rois = {} if args.no_roi else load_rois(args.roi or None)
+    # 2) 运行前按视频名自动查找专属 ROI 文件（0 个 / 1 个 / 多个）
+    roi_file = '' if args.no_roi else resolve_roi_path(args.roi or None, video=video_path, for_write=False)
+    rois = {} if args.no_roi else load_rois(roi_file)
     n_roi = len(rois)
     scorer = AttentionScorer(rois) if n_roi > 0 else None
     use_seg = (not args.no_seg) and (n_roi > 0)
@@ -436,6 +450,8 @@ def main():
 
     print('=' * 66)
     print(f'本次输出目录 : {out_dir}')
+    print(f'输入视频     : {video_path}')
+    print(f'ROI 文件     : {roi_file if (roi_file and n_roi > 0) else "（无对应标注，进入无 ROI 模式）"}')
     print(f'运行模式     : {scene_desc}')
     print(f'渲染视图     : {args.video_mode}')
     print(f'检测模型     : {args.detector}')
@@ -464,9 +480,9 @@ def main():
         print('目标分割     : 关（--no-seg，按静态矩形框计分）')
     print('=' * 66, flush=True)
 
-    cap = cv2.VideoCapture(args.video)
+    cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
-        print('打不开视频：', args.video)
+        print('打不开视频：', video_path)
         return
     W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
@@ -628,7 +644,7 @@ def main():
         norm = (accum_heat / accum_heat.max() * 255).astype(np.uint8)
         colored = cv2.applyColorMap(norm, cv2.COLORMAP_JET)
         imwrite_unicode(out_heatmap, colored)
-        cap2 = cv2.VideoCapture(args.video)
+        cap2 = cv2.VideoCapture(video_path)
         ok2, base = cap2.read()
         cap2.release()
         if ok2:
@@ -655,11 +671,12 @@ def main():
         xlsx = os.path.join(out_dir, '得分.xlsx')
         try:
             vw.export_scores_xlsx(
-                xlsx, scorer, video=str(args.video),
-                roi_file=str(args.roi or os.path.join(HERE, 'roi.json')),
+                xlsx, scorer, video=str(video_path),
+                roi_file=str(roi_file or ''),
                 people=people_per_frame, ms_list=ms_per_frame,
                 extra={
-                    '视频': str(args.video),
+                    '视频': str(video_path),
+                    'ROI 文件': str(roi_file or ''),
                     '场景': '课堂注意力评估' if scorer.mode == 'classroom' else '展馆艺术品关注度排行',
                     '目标': '、'.join(scorer.names),
                     '有效帧数': scorer.n_frames,
@@ -676,7 +693,7 @@ def main():
         try:
             png = vw.save_score_curve_png(
                 os.path.join(out_dir, '得分曲线.png'),
-                scorer, str(args.video), put_texts_fn=put_texts, use_mask=use_seg)
+                scorer, str(video_path), put_texts_fn=put_texts, use_mask=use_seg)
             if png:
                 print(f'  得分曲线 -> {png}')
         except Exception as exc:

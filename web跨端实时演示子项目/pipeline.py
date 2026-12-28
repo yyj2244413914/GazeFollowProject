@@ -33,6 +33,7 @@ for _p in (GZ_DIR, BIZ_DIR):
 import attention_run as ar                        # noqa: E402  处理层
 from calculate import AttentionScorer             # noqa: E402  统计层
 import gpu_guard                                  # noqa: E402  GPU 后端校验
+import viz_windows as vw                          # noqa: E402  无 ROI 注意力最集中点/区定位
 from roi_segmenter import ROISegmenter, draw_roi_masks  # noqa: E402  ROI 物体分割
 
 HEAD_CLASSID = ar.HEAD_CLASSID
@@ -254,13 +255,18 @@ class LivePipeline:
                 meta['normalized'] = {k: float(v)
                                       for k, v in self.scorer.normalized().items()}
 
-        # ---- 5) 右栏画面 = mix（热力图 + 完整标注 + 骨架 + 头部距离 + 视线落点 + ROI 分割掩码）----
+        # ---- 5) 右栏画面 = mix（热力图 + 完整标注 + 骨架 + 头部距离 + 视线落点 + ROI 分割掩码 / 无 ROI 热点）----
         gaze_pts = ar.gaze_points(heatmaps, valid_boxes, w, h)
         right = ar.render_frame(
             frame_bgr, mode=self.right_mode, heat=self.accum, boxes=boxes,
             gaze_pts=gaze_pts, heat_alpha=self.heat_alpha, annotate=True,
             bones=True, head_distance=True)
-        if self.enable_seg and self.roi_masks:
+        hotspot = None
+        if not self.rois:
+            hot_heat = agg if valid_boxes else (self.accum if self.accum.max() > 1e-6 else None)
+            right, hotspot = vw.draw_attention_hotspot(
+                right, hot_heat, put_texts_fn=ar.put_texts)
+        elif self.enable_seg and self.roi_masks:
             right = draw_roi_masks(
                 right, self.roi_masks, names=list(self.rois.keys()),
                 alpha=0.28, put_texts_fn=ar.put_texts)
@@ -276,6 +282,8 @@ class LivePipeline:
             'right_mode': self.right_mode,
             'seg_backend': self.segmenter.backend_name if self.enable_seg else 'off',
             'roi_visible': dict(self.roi_visible) if self.enable_seg else {},
+            'hotspot': {'x': hotspot['x'], 'y': hotspot['y'],
+                        'nx': hotspot['nx'], 'ny': hotspot['ny']} if hotspot else None,
         })
 
         # 左上角 LIVE + 处理耗时（与原版 demo 一致的样式）

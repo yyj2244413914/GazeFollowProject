@@ -523,9 +523,9 @@ def main():
                     help='启动时不自动打开电脑端页面')
     ap.add_argument('--ep', default='cuda', choices=['cuda', 'tensorrt', 'cpu'])
     ap.add_argument('--detector', default='',
-                    help='DEIMv2 ONNX 路径（默认 gazelle-dinov3 目录）')
+                    help='DEIMv2 ONNX 路径（默认 模型参数/实时演示组合 目录）')
     ap.add_argument('--gazelle', default='',
-                    help='Gazelle ONNX 路径（默认 gazelle-dinov3 目录）')
+                    help='Gazelle ONNX 路径（默认 模型参数/实时演示组合 目录）')
     ap.add_argument('--gaze-batch', type=int, default=4,
                     help='视线模型每批人头数（别调大，>=5 会慢 30 倍）')
     args = ap.parse_args()

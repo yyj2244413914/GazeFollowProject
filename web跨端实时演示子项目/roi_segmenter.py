@@ -85,9 +85,12 @@ class _TrackedTarget:
         self.mask = None              # 当前帧掩码 HxW bool（不在画面时为 None）
         self.ref_area = 0             # 初始分割前景面积
         self.ref_size = (0, 0)        # (bw, bh)
-        self.tpl_gray = None          # 固定尺寸灰度模板
-        self.tpl_mask = None          # 对应前景掩码（uint8 0/255）
-        self.tpl_hist = None          # 掩码内 HSV 颜色直方图
+        self.tpl_gray = None          # 当前帧灰度模板（跟随姿态变化平滑更新）
+        self.tpl_mask = None          # 当前帧对应前景掩码（uint8 0/255）
+        self.tpl_hist = None          # 当前帧掩码内 HSV 颜色直方图
+        self.init_tpl_gray = None     # 首帧锚点灰度模板（防漂移 & 全局重检用）
+        self.init_tpl_mask = None     # 首帧锚点前景掩码（uint8 0/255）
+        self.init_hist = None         # 首帧锚点 HSV 颜色直方图
         self.orb_kp = None
         self.orb_des = None
         self.miss_streak = 0
@@ -267,13 +270,16 @@ class ROISegmenter:
                     continue
                 # 再用新掩码区域校验颜色直方图，确保掩码没粘到异色背景上
                 mb = _mask_bbox(m)
+                hsim_init = 1.0
                 if mb is not None:
                     mx1, my1, mx2, my2 = mb
                     crop = frame_bgr[my1:my2, mx1:mx2]
                     cm = m[my1:my2, mx1:mx2]
                     if crop.size > 0:
-                        hsim = _hist_similarity(t.tpl_hist, _calc_hsv_hist(crop, cm))
-                        if hsim < 0.32:
+                        cur_hist = _calc_hsv_hist(crop, cm)
+                        hsim_last = _hist_similarity(t.tpl_hist, cur_hist)
+                        hsim_init = _hist_similarity(t.init_hist, cur_hist) if t.init_hist is not None else hsim_last
+                        if max(hsim_last, hsim_init) < 0.30:
                             t.miss_streak += 1
                             if t.miss_streak >= 2:
                                 t.visible = False
@@ -284,6 +290,9 @@ class ROISegmenter:
                         int(round(0.4 * cur_box[i] + 0.6 * mb[i]))
                         for i in range(4)
                     ]
+                    # 高置信度且未偏离首帧外观锚点时，刷新近期模板以适应人物走动/转身
+                    if hsim_init >= 0.35:
+                        self._update_live_template(t, frame_bgr, gray, mb, m, w, h)
                 t.mask = m
                 t.visible = True
 
@@ -292,8 +301,64 @@ class ROISegmenter:
         return masks, visible
 
     # ------------------------------------------------------------------
-    # 外观指纹提取
+    # 外观指纹提取与模板匹配工具
     # ------------------------------------------------------------------
+    def _build_template(self, crop_gray, crop_mask, bw, bh):
+        """构建固定尺寸灰度模板与前景掩码（保留原始灰度，配合带掩码 matchTemplate 避免分母失真）。"""
+        scale = min(1.0, self.TPL_MAX_SIDE / max(bw, bh))
+        tw = max(8, int(round(bw * scale)))
+        th = max(8, int(round(bh * scale)))
+        tpl_g = cv2.resize(crop_gray, (tw, th), interpolation=cv2.INTER_AREA)
+        tpl_m = (cv2.resize(crop_mask.astype(np.uint8) * 255, (tw, th),
+                            interpolation=cv2.INTER_NEAREST) > 127).astype(np.uint8) * 255
+        return tpl_g, tpl_m
+
+    @staticmethod
+    def _match_template_safe(search_gray, tpl_gray, tpl_mask=None):
+        """执行带掩码的归一化互相关匹配，自动清洗平坦区域 NaN/Inf 并兜底弱纹理目标。"""
+        use_mask = False
+        if tpl_mask is not None and tpl_mask.shape == tpl_gray.shape:
+            fg = tpl_mask > 127
+            fg_ratio = float(fg.mean())
+            if 0.10 <= fg_ratio < 0.98 and float(tpl_gray[fg].std()) >= 4.0:
+                use_mask = True
+
+        try:
+            if use_mask:
+                res = cv2.matchTemplate(
+                    search_gray, tpl_gray, cv2.TM_CCOEFF_NORMED, mask=tpl_mask)
+            elif float(tpl_gray.std()) >= 3.0:
+                res = cv2.matchTemplate(search_gray, tpl_gray, cv2.TM_CCOEFF_NORMED)
+            else:
+                # 极平坦纯色目标（如纯黑板）：改用归一化平方差避免零方差 NaN
+                sq = cv2.matchTemplate(search_gray, tpl_gray, cv2.TM_SQDIFF_NORMED)
+                res = 1.0 - sq
+            res = np.where(np.isfinite(res) & (res >= -1.05) & (res <= 1.05), res, -1.0)
+            _, max_val, _, max_loc = cv2.minMaxLoc(res)
+            if not np.isfinite(max_val) or max_val < -1.0:
+                return -1.0, None
+            return float(min(1.0, max_val)), max_loc
+        except cv2.error:
+            return -1.0, None
+
+    def _update_live_template(self, t, frame_bgr, gray, mb, mask, w, h):
+        """在确认跟踪稳定后温和更新近期模板，使人物走动/转身时保持高匹配度。"""
+        x1, y1, x2, y2 = _clip_box(mb, w, h)
+        bw, bh = max(2, x2 - x1), max(2, y2 - y1)
+        crop_bgr = frame_bgr[y1:y2, x1:x2]
+        crop_gray = gray[y1:y2, x1:x2]
+        crop_mask = mask[y1:y2, x1:x2]
+        if crop_gray.size == 0 or not np.any(crop_mask):
+            return
+        t.tpl_gray, t.tpl_mask = self._build_template(crop_gray, crop_mask, bw, bh)
+        cur_hist = _calc_hsv_hist(crop_bgr, crop_mask)
+        if t.tpl_hist is not None and t.tpl_hist.shape == cur_hist.shape:
+            blended = 0.7 * t.tpl_hist + 0.3 * cur_hist
+            cv2.normalize(blended, blended, 0, 1, cv2.NORM_MINMAX)
+            t.tpl_hist = blended
+        else:
+            t.tpl_hist = cur_hist
+
     def _init_target_fingerprint(self, t, frame_bgr, gray, box, mask, w, h):
         if mask is None or not np.any(mask):
             mask = self._rect_mask(box, h, w)
@@ -305,21 +370,15 @@ class ROISegmenter:
         crop_gray = gray[y1:y2, x1:x2]
         crop_mask = mask[y1:y2, x1:x2]
 
-        # 缩放到统一小尺寸做快速模板匹配；将掩码外的背景像素填为前景均值（消除背景干扰且避开 OpenCV mask NaN bug）
-        scale = min(1.0, self.TPL_MAX_SIDE / max(bw, bh))
-        tw = max(8, int(round(bw * scale)))
-        th = max(8, int(round(bh * scale)))
-        tpl_g = cv2.resize(crop_gray, (tw, th), interpolation=cv2.INTER_AREA)
-        tpl_m = cv2.resize(crop_mask.astype(np.uint8) * 255, (tw, th),
-                           interpolation=cv2.INTER_NEAREST) > 127
-        if np.any(tpl_m) and not np.all(tpl_m):
-            fg_mean = int(round(float(tpl_g[tpl_m].mean())))
-            tpl_g = tpl_g.copy()
-            tpl_g[~tpl_m] = fg_mean
+        tpl_g, tpl_m = self._build_template(crop_gray, crop_mask, bw, bh)
         t.tpl_gray = tpl_g
-        t.tpl_mask = tpl_m.astype(np.uint8) * 255
+        t.tpl_mask = tpl_m
+        t.init_tpl_gray = tpl_g.copy()
+        t.init_tpl_mask = tpl_m.copy()
 
-        t.tpl_hist = _calc_hsv_hist(crop_bgr, crop_mask)
+        init_hist = _calc_hsv_hist(crop_bgr, crop_mask)
+        t.tpl_hist = init_hist
+        t.init_hist = init_hist.copy()
 
         # ORB 局部关键点（仅保留物体掩码区域内的特征点）
         kp, des = self._orb.detectAndCompute(crop_gray, crop_mask.astype(np.uint8) * 255)
@@ -358,7 +417,7 @@ class ROISegmenter:
         if sw < 12 or sh < 12:
             return False, None
 
-        # 把搜索窗缩放到与模板一致的比例尺，单次匹配 < 1ms
+        # 把搜索窗缩放到与模板一致的比例尺，单次匹配 ~1ms
         th, tw = t.tpl_gray.shape[:2]
         base_scale = tw / float(max(1, bw))
         search_crop = gray[sy1:sy2, sx1:sx2]
@@ -372,21 +431,16 @@ class ROISegmenter:
             if rw <= tw or rh <= th or rw > 320 or rh > 320:
                 continue
             resized = cv2.resize(search_crop, (rw, rh), interpolation=cv2.INTER_AREA)
-            try:
-                res = cv2.matchTemplate(resized, t.tpl_gray, cv2.TM_CCOEFF_NORMED)
-                res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
-                _, max_val, _, max_loc = cv2.minMaxLoc(res)
-                if not np.isfinite(max_val):
-                    continue
-                if max_val > best_score:
-                    best_score = float(max_val)
-                    bx1 = sx1 + max_loc[0] / sc
-                    by1 = sy1 + max_loc[1] / sc
-                    nbw = bw * sf
-                    nbh = bh * sf
-                    best_box = [bx1, by1, bx1 + nbw, by1 + nbh]
-            except cv2.error:
+            max_val, max_loc = self._match_template_safe(resized, t.tpl_gray, t.tpl_mask)
+            if max_loc is None:
                 continue
+            if max_val > best_score:
+                best_score = float(max_val)
+                bx1 = sx1 + max_loc[0] / sc
+                by1 = sy1 + max_loc[1] / sc
+                nbw = bw * sf
+                nbh = bh * sf
+                best_box = [bx1, by1, bx1 + nbw, by1 + nbh]
 
         if best_box is None:
             return False, None
@@ -405,13 +459,22 @@ class ROISegmenter:
         if cand_bgr.size == 0:
             return False, None
 
-        # 外观双重验证：结构相关性 (NCC) + 颜色直方图相似度
-        hsim = _hist_similarity(t.tpl_hist, _calc_hsv_hist(cand_bgr))
+        # 外观双重验证：前景掩码结构相关性 (NCC) + 同掩码口径颜色直方图相似度
+        cand_mask = None
+        if t.tpl_mask is not None and t.tpl_mask.size > 0:
+            cm = cv2.resize(t.tpl_mask, (cand_bgr.shape[1], cand_bgr.shape[0]),
+                            interpolation=cv2.INTER_NEAREST) > 127
+            if np.any(cm):
+                cand_mask = cm
+        cand_hist = _calc_hsv_hist(cand_bgr, cand_mask)
+        hsim_last = _hist_similarity(t.tpl_hist, cand_hist)
+        hsim_init = _hist_similarity(t.init_hist, cand_hist) if t.init_hist is not None else hsim_last
+        hsim = max(hsim_last, hsim_init)
         # 对纯色/弱纹理物体（如黑板）NCC 可能略低但颜色高度一致；对复杂物体两者皆高
         passed = (
-            (best_score >= 0.48 and hsim >= 0.38)
-            or (best_score >= 0.62 and hsim >= 0.25)
-            or (best_score >= 0.36 and hsim >= 0.72)
+            (best_score >= 0.45 and hsim >= 0.35)
+            or (best_score >= 0.60 and hsim >= 0.25)
+            or (best_score >= 0.32 and hsim >= 0.70)
         )
         if not passed:
             return False, None
@@ -421,6 +484,10 @@ class ROISegmenter:
     # 全图重检（镜头急甩或物体离开画面后重新入画）
     # ------------------------------------------------------------------
     def _redetect_global(self, t, frame_bgr, gray, frame_kp, frame_des, w, h, strict=True):
+        ref_hist = t.init_hist if t.init_hist is not None else t.tpl_hist
+        ref_tpl = t.init_tpl_gray if t.init_tpl_gray is not None else t.tpl_gray
+        ref_msk = t.init_tpl_mask if t.init_tpl_mask is not None else t.tpl_mask
+
         # 方式 A：ORB 局部特征匹配 + 几何中值定位
         if (t.orb_des is not None and frame_des is not None
                 and len(t.orb_des) >= 6 and len(frame_des) >= 6):
@@ -444,38 +511,45 @@ class ROISegmenter:
                             cbox = _clip_box([bx1, by1, bx2, by2], w, h)
                             crop = frame_bgr[cbox[1]:cbox[3], cbox[0]:cbox[2]]
                             if crop.size > 0:
-                                hsim = _hist_similarity(t.tpl_hist, _calc_hsv_hist(crop))
-                                if hsim >= (0.48 if strict else 0.35):
+                                cm = (cv2.resize(ref_msk, (crop.shape[1], crop.shape[0]),
+                                                 interpolation=cv2.INTER_NEAREST) > 127
+                                      if ref_msk is not None else None)
+                                hsim = _hist_similarity(ref_hist, _calc_hsv_hist(crop, cm))
+                                if hsim >= (0.45 if strict else 0.35):
                                     return True, cbox
             except cv2.error:
                 pass
 
-        # 方式 B：低分辨率全图掩码模板匹配（对弱纹理物体如画框/黑板更有效）
-        if t.tpl_gray is None or t.ref_size[0] <= 0:
+        # 方式 B：低分辨率全图带掩码模板匹配（对弱纹理物体如画框/黑板更有效）
+        if ref_tpl is None or t.ref_size[0] <= 0:
             return False, None
-        th, tw = t.tpl_gray.shape[:2]
+        th, tw = ref_tpl.shape[:2]
         sc = tw / float(max(1, t.ref_size[0]))
         fw = max(tw + 2, int(round(w * sc)))
         fh = max(th + 2, int(round(h * sc)))
+        tpl_use, msk_use = ref_tpl, ref_msk
         if fw > 360 or fh > 360:
             factor = 360.0 / max(fw, fh)
-            fw, fh = max(tw + 2, int(round(fw * factor))), max(th + 2, int(round(fh * factor)))
-            sc *= factor
+            ntw = max(8, int(round(tw * factor)))
+            nth = max(8, int(round(th * factor)))
+            tpl_use = cv2.resize(ref_tpl, (ntw, nth), interpolation=cv2.INTER_AREA)
+            if ref_msk is not None:
+                msk_use = (cv2.resize(ref_msk, (ntw, nth),
+                                      interpolation=cv2.INTER_NEAREST) > 127).astype(np.uint8) * 255
+            fw = max(ntw + 2, int(round(fw * factor)))
+            fh = max(nth + 2, int(round(fh * factor)))
+            sc = ntw / float(max(1, t.ref_size[0]))
+            tw, th = ntw, nth
         if fw <= tw or fh <= th:
             return False, None
 
         small_gray = cv2.resize(gray, (fw, fh), interpolation=cv2.INTER_AREA)
-        try:
-            res = cv2.matchTemplate(small_gray, t.tpl_gray, cv2.TM_CCOEFF_NORMED)
-            res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
-            _, max_val, _, max_loc = cv2.minMaxLoc(res)
-        except cv2.error:
+        max_val, max_loc = self._match_template_safe(small_gray, tpl_use, msk_use)
+        if max_loc is None:
             return False, None
 
-        if not np.isfinite(max_val):
-            return False, None
-        ncc_thr = 0.62 if strict else 0.52
-        hist_thr = 0.58 if strict else 0.42
+        ncc_thr = 0.60 if strict else 0.50
+        hist_thr = 0.55 if strict else 0.40
         if max_val < ncc_thr:
             return False, None
 
@@ -485,7 +559,10 @@ class ROISegmenter:
         crop = frame_bgr[cbox[1]:cbox[3], cbox[0]:cbox[2]]
         if crop.size == 0:
             return False, None
-        hsim = _hist_similarity(t.tpl_hist, _calc_hsv_hist(crop))
+        cm = (cv2.resize(ref_msk, (crop.shape[1], crop.shape[0]),
+                         interpolation=cv2.INTER_NEAREST) > 127
+              if ref_msk is not None else None)
+        hsim = _hist_similarity(ref_hist, _calc_hsv_hist(crop, cm))
         if hsim < hist_thr:
             return False, None
         return True, cbox

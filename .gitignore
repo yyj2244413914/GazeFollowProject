@@ -3,12 +3,17 @@ __pycache__/
 *.pyc
 *.pyo
 
-# 大文件：视频、模型权重、npy 数组、超大演示文稿（超 GitHub 100 MB 限制，请用网盘/Releases 备份）
+# 大文件：视频、模型权重、npy 数组、超大演示文稿与压缩包（超 GitHub 100 MB 限制，请用网盘/Releases 备份）
 *.mp4
 *.npy
 *.onnx
 *.pt
 *.pptx
+*.pptm
+*.zip
+
+# 本地运行产生的临时时间戳输出归档（含大量视频、热力图与 CSV，避免仓库膨胀）
+结果输出文件夹/
 
 # 内嵌的第三方 gazelle-dinov3 仓库（如需版本管理，请单独 push 或改成 submodule）
 gazelle-dinov3/

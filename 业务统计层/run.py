@@ -2,24 +2,26 @@
 """业务统计层：ROI 标记 + 注意力打分 + 统计报表。
 
 这是"业务"层，所有和 ROI / 打分相关的逻辑都在这里。
-处理层（gazelle-dinov3/attention_run.py）只负责跑推理、出数据，不碰 ROI。
+处理层（业务统计层/attention_run.py）负责跑推理、出数据。
 
-数据来源：
-    E:\\GazeFollow\\结果输出文件夹\\gaze_log.csv      每人每帧视线落点明细
-    E:\\GazeFollow\\结果输出文件夹\\heatmaps.npy     每帧全员注意力热力图 (n,64,64)
-本文件夹：
-    roi.json                                        关注区域标记
+数据来源（默认自动读取 项目根目录/结果输出文件夹/ 下最新时间戳子目录）：
+    gaze_log.csv      每人每帧视线落点明细
+    heatmaps.npy      每帧全员注意力热力图 (n,64,64)
+ROI 标注目录（按视频名自动独立保存，互不覆盖）：
+    视频素材/ROI标记/<视频名>.json
 
 用法：
-    # 1) 标记关注区域（弹窗拖框，存到本文件夹 roi.json）
-    python run.py --mark
+    # 1) 标记关注区域（弹窗拖框，自动存到 视频素材/ROI标记/<视频名>.json）
+    python run.py --mark --clear
+    python run.py --mark --clear --video "..\视频素材\视频源\课堂素材_1.mp4"
+    python run.py --mark --clear --video "课堂素材_1.mp4"
 
     # 2) 出统计报表
     python run.py
-    python run.py --fps 30 --top 10
+    python run.py --video "课堂素材_1.mp4" --fps 30 --top 10
 
 输出：
-    控制台报表 + E:\\GazeFollow\\结果输出文件夹\\report.txt
+    控制台报表 + 数据目录/report.txt
 """
 import argparse
 import csv
@@ -27,13 +29,20 @@ import json
 import os
 from collections import Counter, defaultdict
 
+from calculate import (
+    DEFAULT_DATA_DIR,
+    ROI_DIR,
+    load_rois as _load_rois_file,
+    resolve_roi_path,
+    resolve_video_path,
+)
+
 # ---------------------------------------------------------------------------
 # 路径
 # ---------------------------------------------------------------------------
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-ROI_PATH = os.path.join(HERE, 'roi.json')
-DEFAULT_DATA_DIR = os.path.join(ROOT, '结果输出文件夹')
+ROI_PATH = os.path.join(ROI_DIR, 'sample.json')
 DEFAULT_VIDEO = os.path.join(ROOT, 'sample.mp4')
 
 
@@ -109,11 +118,8 @@ def put_text(frame, text, org, scale=0.9, color=(0, 255, 255)):
 # ---------------------------------------------------------------------------
 # ROI
 # ---------------------------------------------------------------------------
-def load_rois():
-    if not os.path.exists(ROI_PATH):
-        return {}
-    with open(ROI_PATH, 'r', encoding='utf-8') as f:
-        return json.load(f)
+def load_rois(roi_path=None, video=None):
+    return _load_rois_file(roi_path, video=video)
 
 
 def which_roi(nx, ny, rois):
@@ -147,27 +153,31 @@ def _screen_size():
     return 1920, 1080
 
 
-def mark_rois(video, clear=False):
-    """弹窗拖框标记 ROI -> 本文件夹 roi.json。
+def mark_rois(video, clear=False, roi_path=None):
+    """弹窗拖框标记 ROI -> 视频素材/ROI标记/<视频名>.json（各视频独立保存，互不覆盖）。
 
     - 每标一个立刻保存，中途按 Esc / Ctrl+C 退出也不会丢
-    - 默认在已有 ROI 基础上**追加**
-    - clear=True 时先**清空**已有 ROI，重新开始标（标错了用这个）
+    - 默认在当前视频已有 ROI 基础上**追加**
+    - clear=True 时先**清空**当前视频已有 ROI，重新开始标（标错了用这个）
     """
     import cv2
-    rois = {} if clear else load_rois()
+    src = int(video) if isinstance(video, int) or str(video).strip().isdigit() else resolve_video_path(video)
+    target_path = resolve_roi_path(roi_path, video=src, for_write=True)
+    os.makedirs(os.path.dirname(target_path), exist_ok=True)
 
-    cap = cv2.VideoCapture(video)
+    rois = {} if clear else load_rois(target_path)
+
+    cap = cv2.VideoCapture(src)
     ok, frame = cap.read()
     cap.release()
     if not ok:
-        print('读不到视频：', video, '（roi.json 未做任何改动）')
-        return
+        print('读不到视频：', src, '（ROI 文件未做任何改动）')
+        return target_path
 
     if clear:
-        with open(ROI_PATH, 'w', encoding='utf-8') as f:
+        with open(target_path, 'w', encoding='utf-8') as f:
             json.dump({}, f, ensure_ascii=False, indent=2)
-        print('已清空旧的 ROI，重新开始标记')
+        print(f'已清空该视频旧 ROI（{target_path}），重新开始标记')
 
     H, W = frame.shape[:2]
 
@@ -181,17 +191,20 @@ def mark_rois(video, clear=False):
         print(f' 画面 {W}x{H} 较大，已缩放到 {disp.shape[1]}x{disp.shape[0]} 显示')
 
     def _save():
-        with open(ROI_PATH, 'w', encoding='utf-8') as f:
+        os.makedirs(os.path.dirname(target_path), exist_ok=True)
+        with open(target_path, 'w', encoding='utf-8') as f:
             json.dump(rois, f, ensure_ascii=False, indent=2)
 
     print('=' * 64)
+    print(f' 标注视频 : {src}')
+    print(f' 保存位置 : {target_path}')
     print(' 拖框标记目标 -> 按【回车/空格】确认 -> 回终端输入名字')
     print(' 【第一个标记的会作为"焦点区"，比如黑板/讲台】')
     print(' 全部标完后：鼠标移到窗口里按【Esc】结束')
-    print(' ※ 每标完一个立刻保存，中途退出不会丢')
+    print(' ※ 每标完一个立刻保存，各视频独立保存互不覆盖')
     if rois:
-        print(f' ※ 已有 {len(rois)} 个：{list(rois.keys())}（会在其基础上追加）')
-        print(' ※ 想重新标请用：  python run.py --mark --clear')
+        print(f' ※ 该视频已有 {len(rois)} 个：{list(rois.keys())}（会在其基础上追加）')
+        print(' ※ 想清空该视频重标请加参数：--clear')
     print('=' * 64)
 
     idx = 1
@@ -230,10 +243,10 @@ def mark_rois(video, clear=False):
 
     if not rois:
         print('没有标记任何 ROI')
-        return
+        return target_path
 
     _save()
-    print(f'\n共 {len(rois)} 个 ROI 已保存 -> {ROI_PATH}')
+    print(f'\n共 {len(rois)} 个 ROI 已保存 -> {target_path}')
     print(f'焦点区(算课堂得分) = {list(rois.keys())[0]}')
 
     dh, dw = disp.shape[:2]
@@ -247,6 +260,7 @@ def mark_rois(video, clear=False):
     cv2.imshow('ROI preview - press any key to close', preview)
     cv2.waitKey(0)
     cv2.destroyAllWindows()
+    return target_path
 
 
 # ---------------------------------------------------------------------------
@@ -269,7 +283,10 @@ def main():
     ap.add_argument('--mark', action='store_true', help='标记关注区域(ROI)后退出')
     ap.add_argument('--clear', action='store_true',
                     help='配合 --mark 使用：先清空已有 ROI 再重新标（标错时用）')
-    ap.add_argument('--video', default=DEFAULT_VIDEO, help='标记 ROI 时用哪个视频')
+    ap.add_argument('--video', default=DEFAULT_VIDEO,
+                    help='标记/报表对应视频（支持仅写文件名，自动去 视频素材/视频源/ 查找）')
+    ap.add_argument('--roi', default='',
+                    help='手动指定 ROI 文件路径（留空时自动按视频名存取 视频素材/ROI标记/<视频名>.json）')
     ap.add_argument('--data-dir', default=DEFAULT_DATA_DIR, help='数据目录')
     ap.add_argument('--fps', type=float, default=30.0, help='视频帧率（换算时长）')
     ap.add_argument('--focus-roi', default='',
@@ -278,11 +295,13 @@ def main():
     ap.add_argument('--top', type=int, default=15, help='每人统计显示前几个')
     args = ap.parse_args()
 
+    video_path = resolve_video_path(args.video)
     if args.mark:
-        mark_rois(args.video, clear=args.clear)
+        mark_rois(video_path, clear=args.clear, roi_path=args.roi or None)
         return
 
-    rois = load_rois()
+    roi_file = resolve_roi_path(args.roi or None, video=video_path, for_write=False)
+    rois = load_rois(roi_file)
     focus_names = ([s.strip() for s in args.focus_roi.split(',') if s.strip()]
                    if args.focus_roi else (list(rois.keys())[:1] if rois else []))
 
@@ -293,8 +312,8 @@ def main():
     if not gaze and not os.path.exists(hm_path):
         print(f'[错误] 在 {d} 里没找到 gaze_log.csv / heatmaps.npy')
         print('       请先跑处理层：')
-        print(r'         cd E:\GazeFollow\gazelle-dinov3')
-        print('         python attention_run.py --video-mode overlay')
+        print(f'         cd "{HERE}"')
+        print('         python attention_run.py --video-mode mix')
         return
 
     lines = []

@@ -44,7 +44,12 @@ for _p in (GZ_DIR, WEB_DIR):
         sys.path.insert(0, _p)
 
 import attention_run as ar                        # noqa: E402  复用处理层
-from calculate import AttentionScorer, load_rois  # noqa: E402
+from calculate import (                           # noqa: E402
+    AttentionScorer,
+    load_rois,
+    resolve_roi_path,
+    resolve_video_path,
+)
 import gpu_guard                                  # noqa: E402  GPU 后端校验
 from roi_segmenter import (                       # noqa: E402  动态目标跟踪与掩码分割
     ROISegmenter,
@@ -73,7 +78,8 @@ def main():
     )
 
     ap = argparse.ArgumentParser()
-    ap.add_argument('--video', default=os.path.join(ROOT, 'sample.mp4'))
+    ap.add_argument('--video', default=os.path.join(ROOT, 'sample.mp4'),
+                    help='视频路径/文件名或摄像头编号（仅写文件名时自动到 视频素材/视频源/ 查找）')
     ap.add_argument('--detector', default=default_det,
                     help='检测模型 ONNX 路径（默认 模型参数/实时演示组合）')
     ap.add_argument('--gazelle', default=default_gaze,
@@ -83,11 +89,13 @@ def main():
                     choices=['mix', 'overlay', 'gaze'],
                     help='推理视图模式：mix(默认) / overlay / gaze')
     ap.add_argument('--roi', default='',
-                    help='ROI 文件路径（默认读 业务统计层/roi.json；无文件时自动进入无 ROI 聚焦热点模式）')
+                    help='ROI 文件路径（留空时自动按视频名读 视频素材/ROI标记/<视频名>.json；不存在则进入无 ROI 模式）')
     ap.add_argument('--no-roi', action='store_true',
-                    help='忽略 roi.json，进入无 ROI 自动定位当前注意力最集中点/区域模式')
+                    help='忽略对应 ROI 文件，进入无 ROI 自动定位当前注意力最集中点/区域模式')
     ap.add_argument('--mark', action='store_true',
-                    help='启动前先弹窗重新标定 ROI')
+                    help='启动前先弹窗标定当前视频的 ROI（自动保存到 视频素材/ROI标记/<视频名>.json）')
+    ap.add_argument('--clear', action='store_true',
+                    help='配合 --mark 使用：先清空当前视频的旧 ROI 再重新标')
     ap.add_argument('--no-seg', action='store_true',
                     help='关闭 ROI 目标分割掩码（退回静态矩形框计分）')
     ap.add_argument('--gaze-batch', type=int, default=4,
@@ -103,13 +111,15 @@ def main():
                     help='无窗口后台运行（仅录像与导出）')
     args = ap.parse_args()
 
-    # 支持视频文件与摄像头编号（--video 0）
-    src = int(args.video) if str(args.video).strip().isdigit() else args.video
+    # 支持视频文件（含仅写文件名自动定位 视频素材/视频源/）与摄像头编号（--video 0）
+    video_raw = str(args.video).strip()
+    src = int(video_raw) if video_raw.isdigit() else resolve_video_path(video_raw)
 
-    # 1) 运行前判断 ROI 数量（0 / 1 / >=2）
+    # 1) 运行前按视频名自动查找/标定专属 ROI 文件（0 / 1 / >=2）
     if args.mark and not args.no_roi:
-        mark_rois(src)
-    rois = {} if args.no_roi else load_rois(args.roi or None)
+        mark_rois(src, clear=args.clear, roi_path=args.roi or None)
+    roi_file = '' if args.no_roi else resolve_roi_path(args.roi or None, video=src, for_write=False)
+    rois = {} if args.no_roi else load_rois(roi_file)
     n_roi = len(rois)
     scorer = AttentionScorer(rois) if n_roi > 0 else None
     use_seg = (not args.no_seg) and (n_roi > 0)
@@ -125,6 +135,8 @@ def main():
     run_dir = vw.make_timestamp_dir(args.out_root)
     print('=' * 66)
     print(f'本次输出目录 : {run_dir}')
+    print(f'输入视频源   : {src}')
+    print(f'ROI 文件     : {roi_file if (roi_file and n_roi > 0) else "（无对应标注，进入无 ROI 模式）"}')
     print(f'场景判定     : {mode_cn}')
     print(f'推理视图     : {args.mode}')
     print(f'检测模型     : {args.detector}')
@@ -196,12 +208,12 @@ def main():
             xlsx = os.path.join(run_dir, '得分.xlsx')
             try:
                 vw.export_scores_xlsx(
-                    xlsx, scorer, video=str(args.video),
-                    roi_file=str(args.roi or os.path.join(HERE, 'roi.json')),
+                    xlsx, scorer, video=str(src),
+                    roi_file=str(roi_file or ''),
                     people=people_per_frame, ms_list=ms_per_frame,
                     extra={
-                        '视频': str(args.video),
-                        'ROI 文件': str(args.roi or 'roi.json'),
+                        '视频': str(src),
+                        'ROI 文件': str(roi_file or ''),
                         '场景': mode_cn,
                         '目标': '、'.join(scorer.names),
                         '有效帧数': scorer.n_frames,
@@ -222,7 +234,7 @@ def main():
             try:
                 png = vw.save_score_curve_png(
                     os.path.join(run_dir, '得分曲线.png'),
-                    scorer, str(args.video), put_texts_fn=ar.put_texts,
+                    scorer, str(src), put_texts_fn=ar.put_texts,
                     use_mask=use_seg)
                 if png:
                     print(f'得分曲线 PNG   -> {png}')

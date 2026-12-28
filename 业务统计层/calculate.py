@@ -38,8 +38,78 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-ROI_PATH = os.path.join(HERE, 'roi.json')
+MEDIA_DIR = os.path.join(ROOT, '视频素材')
+VIDEO_SRC_DIR = os.path.join(MEDIA_DIR, '视频源')
+ROI_DIR = os.path.join(MEDIA_DIR, 'ROI标记')
+LEGACY_ROI_PATH = os.path.join(HERE, 'roi.json')
+ROI_PATH = os.path.join(ROI_DIR, 'sample.json')
 DEFAULT_DATA_DIR = os.path.join(ROOT, '结果输出文件夹')
+
+
+def resolve_video_path(video):
+    """智能解析视频路径：支持摄像头编号、完整/相对路径、仅文件名或旧 视频素材/ 路径。"""
+    if video is None:
+        return ''
+    s = str(video).strip()
+    if not s:
+        return ''
+    if s.isdigit():
+        return s
+    if os.path.exists(s):
+        return s
+    base = os.path.basename(s)
+    for folder in (VIDEO_SRC_DIR, MEDIA_DIR, ROOT):
+        cand = os.path.join(folder, base)
+        if os.path.isfile(cand):
+            return cand
+    return s
+
+
+def roi_path_for_video(video=None):
+    """返回指定视频对应的专属 ROI 文件路径：视频素材/ROI标记/<视频名>.json。"""
+    if video is None or str(video).strip() == '':
+        stem = 'sample'
+    else:
+        s = str(video).strip()
+        if s.isdigit():
+            stem = f'camera_{s}'
+        else:
+            stem = os.path.splitext(os.path.basename(s))[0] or 'sample'
+    return os.path.join(ROI_DIR, f'{stem}.json')
+
+
+def resolve_roi_path(roi_arg=None, video=None, for_write=False):
+    """解析最终 ROI 文件路径。
+
+    规则：
+    1. 显式传了 --roi 时优先使用（支持直接传文件名，自动在 视频素材/ROI标记/ 下查找）；
+    2. 未传 --roi 时按视频名映射到 视频素材/ROI标记/<视频名>.json：
+       - 写入模式（--mark）：始终返回该专属路径，各视频互不覆盖；
+       - 读取模式：若该视频专属文件存在则返回它；否则返回空串（自动进入无 ROI 热点模式，
+         避免误用其他视频的标注）；仅当未指定任何视频时回退 sample.json / 旧 roi.json。
+    """
+    if roi_arg:
+        s = str(roi_arg).strip()
+        if os.path.exists(s):
+            return s
+        if not os.path.dirname(s):
+            cand = os.path.join(ROI_DIR, s if s.lower().endswith('.json') else f'{s}.json')
+            if for_write or os.path.exists(cand):
+                return cand
+        return s
+
+    if video is not None and str(video).strip() != '':
+        cand = roi_path_for_video(video)
+        if for_write or os.path.exists(cand):
+            return cand
+        return ''
+
+    if for_write:
+        return roi_path_for_video(None)
+    for cand in (ROI_PATH, LEGACY_ROI_PATH):
+        if os.path.exists(cand):
+            return cand
+    return ''
 
 
 def resolve_latest_data_dir(data_dir, marker='heatmaps.npy'):
@@ -58,12 +128,12 @@ def resolve_latest_data_dir(data_dir, marker='heatmaps.npy'):
     return data_dir
 
 
-def load_rois(path=None):
-    path = path or ROI_PATH
-    if not os.path.exists(path):
+def load_rois(path=None, video=None):
+    target = resolve_roi_path(path, video=video, for_write=False)
+    if not target or not os.path.exists(target):
         return {}
     # utf-8-sig：兼容记事本等工具写入的 BOM，否则 json 会直接报错
-    with open(path, 'r', encoding='utf-8-sig') as f:
+    with open(target, 'r', encoding='utf-8-sig') as f:
         return json.load(f)
 
 
@@ -175,14 +245,19 @@ class AttentionScorer:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--data-dir', default=DEFAULT_DATA_DIR)
-    ap.add_argument('--roi', default=ROI_PATH)
+    ap.add_argument('--video', default='',
+                    help='按视频名自动查找 视频素材/ROI标记/<视频名>.json')
+    ap.add_argument('--roi', default='',
+                    help='ROI json 路径或文件名（留空时按 --video 自动查找）')
     ap.add_argument('--fps', type=float, default=30.0)
     ap.add_argument('--segments', type=int, default=10)
     args = ap.parse_args()
 
-    rois = load_rois(args.roi)
+    video_path = resolve_video_path(args.video) if args.video else None
+    roi_file = resolve_roi_path(args.roi or None, video=video_path, for_write=False)
+    rois = load_rois(roi_file)
     if not rois:
-        print('[错误] 没有 roi.json，请先跑:  python run.py --mark')
+        print(f'[错误] 未找到对应 ROI 文件（目录：{ROI_DIR}），请先跑:  python run.py --mark --video "<视频>"')
         return
 
     data_dir = resolve_latest_data_dir(args.data_dir, 'heatmaps.npy')
